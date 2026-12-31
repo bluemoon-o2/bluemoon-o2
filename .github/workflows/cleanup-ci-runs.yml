@@ -1,0 +1,239 @@
+name: Weekly Cleanup Non-Success CI Runs
+
+on:
+  schedule:
+    # Every Sunday at 03:00 UTC (11:00 UTC+8)
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      owners:
+        description: "Comma-separated GitHub owners/orgs to clean"
+        required: false
+        default: "bluemoon-o2,ohtensorplay"
+        type: string
+      noise_retention_days:
+        description: "Retention days for cancelled/skipped/stale/neutral runs (0 = delete immediately)"
+        required: false
+        default: "3"
+        type: string
+      failure_retention_days:
+        description: "Retention days for failure/timed_out/action_required/startup_failure runs (0 = delete immediately)"
+        required: false
+        default: "14"
+        type: string
+      dry_run:
+        description: "Report runs that would be deleted without deleting anything"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: cleanup-ci-runs
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    name: Cleanup non-success CI runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Scan and clean non-success workflow runs
+        env:
+          GH_PAT: ${{ secrets.CI_CLEANUP_TOKEN }}
+          OWNERS: ${{ inputs.owners || 'bluemoon-o2,ohtensorplay' }}
+          NOISE_DAYS: ${{ inputs.noise_retention_days || '3' }}
+          FAILURE_DAYS: ${{ inputs.failure_retention_days || '14' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          TOKEN = os.environ.get("GH_PAT", "").strip()
+          if not TOKEN:
+              sys.exit("Missing CI_CLEANUP_TOKEN secret")
+
+          OWNERS = {o.strip().lower() for o in os.environ.get("OWNERS", "").split(",") if o.strip()}
+          NOISE_DAYS = int(os.environ.get("NOISE_DAYS", "3"))
+          FAILURE_DAYS = int(os.environ.get("FAILURE_DAYS", "14"))
+          DRY_RUN = os.environ.get("DRY_RUN", "false").lower() == "true"
+          CURRENT_RUN_ID = int(os.environ.get("CURRENT_RUN_ID", "0") or "0")
+
+          NOISE_CONCLUSIONS = ("cancelled", "skipped", "stale", "neutral")
+          FAILURE_CONCLUSIONS = ("failure", "timed_out", "action_required", "startup_failure")
+          ALL_TARGET_CONCLUSIONS = NOISE_CONCLUSIONS + FAILURE_CONCLUSIONS
+
+          NOW = datetime.now(timezone.utc)
+          NOISE_CUTOFF = NOW - timedelta(days=NOISE_DAYS)
+          FAILURE_CUTOFF = NOW - timedelta(days=FAILURE_DAYS)
+
+          HEADERS = {
+              "Authorization": f"Bearer {TOKEN}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "weekly-ci-cleanup",
+          }
+
+          def gh_request(method: str, path: str, retries: int = 4):
+              url = f"https://api.github.com{path}"
+              for attempt in range(retries):
+                  req = urllib.request.Request(url, method=method, headers=HEADERS)
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          raw = resp.read()
+                          remaining = int(resp.headers.get("X-RateLimit-Remaining", "100"))
+                          if remaining < 50:
+                              reset = int(resp.headers.get("X-RateLimit-Reset", "0"))
+                              wait = max(1, min(60, reset - int(time.time()) + 1))
+                              time.sleep(wait)
+                          return resp.status, (json.loads(raw) if raw else None)
+                  except urllib.error.HTTPError as e:
+                      body = e.read().decode("utf-8", errors="replace")[:200]
+                      if e.code in (429, 500, 502, 503, 504) or (e.code == 403 and "rate limit" in body.lower()):
+                          wait = min(60, 2 ** (attempt + 1))
+                          print(f"Transient HTTP {e.code} on {method} {path}, retrying in {wait}s...", file=sys.stderr)
+                          time.sleep(wait)
+                          continue
+                      return e.code, body
+                  except Exception as e:
+                      if attempt + 1 < retries:
+                          time.sleep(2 ** (attempt + 1))
+                          continue
+                      return 0, str(e)
+              return 0, "max retries exceeded"
+
+          def list_repos() -> list[str]:
+              repos: dict[str, dict] = {}
+              for endpoint in [
+                  "/user/repos?per_page=100&affiliation=owner,organization_member",
+                  *[f"/orgs/{o}/repos?per_page=100&type=all" for o in sorted(OWNERS)],
+              ]:
+                  page = 1
+                  while True:
+                      sep = "&" if "?" in endpoint else "?"
+                      code, data = gh_request("GET", f"{endpoint}{sep}page={page}")
+                      if code != 200 or not isinstance(data, list) or not data:
+                          break
+                      for r in data:
+                          owner = r["owner"]["login"].lower()
+                          if owner not in OWNERS:
+                              continue
+                          if r.get("archived"):
+                              continue
+                          perms = r.get("permissions") or {}
+                          if perms and not (perms.get("admin") or perms.get("push")):
+                              continue
+                          repos[r["full_name"]] = r
+                      if len(data) < 100:
+                          break
+                      page += 1
+              return sorted(repos.keys())
+
+          def fetch_runs_by_conclusion(full_name: str, conclusion: str) -> list[dict]:
+              runs: list[dict] = []
+              page = 1
+              while True:
+                  q = urllib.parse.urlencode({"status": conclusion, "per_page": 100, "page": page})
+                  code, data = gh_request("GET", f"/repos/{full_name}/actions/runs?{q}")
+                  if code != 200 or not isinstance(data, dict):
+                      break
+                  batch = data.get("workflow_runs") or []
+                  if not batch:
+                      break
+                  runs.extend(batch)
+                  if len(batch) < 100 or len(runs) >= 1000:
+                      break
+                  page += 1
+              return runs
+
+          repos = list_repos()
+          print(
+              f"Scanning {len(repos)} repos under {sorted(OWNERS)} "
+              f"(dry_run={DRY_RUN}, noise>{NOISE_DAYS}d, failure>{FAILURE_DAYS}d)"
+          )
+
+          rows = []
+          total_deleted = 0
+          total_kept = 0
+          total_failed = 0
+
+          for full_name in repos:
+              candidates: dict[int, dict] = {}
+              for conc in ALL_TARGET_CONCLUSIONS:
+                  for run in fetch_runs_by_conclusion(full_name, conc):
+                      if run.get("status") != "completed":
+                          continue
+                      if run.get("conclusion") in (None, "success"):
+                          continue
+                      if run["id"] == CURRENT_RUN_ID:
+                          continue
+                      candidates[run["id"]] = run
+
+              if not candidates:
+                  continue
+
+              to_delete = []
+              kept = 0
+              for run in candidates.values():
+                  conc = run.get("conclusion")
+                  ts_str = run.get("updated_at") or run.get("created_at")
+                  ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                  cutoff = NOISE_CUTOFF if conc in NOISE_CONCLUSIONS else FAILURE_CUTOFF
+                  if ts <= cutoff:
+                      to_delete.append(run)
+                  else:
+                      kept += 1
+
+              deleted = 0
+              failed = 0
+              for run in to_delete:
+                  if DRY_RUN:
+                      deleted += 1
+                      continue
+                  code, err = gh_request("DELETE", f"/repos/{full_name}/actions/runs/{run['id']}")
+                  if code in (204, 404):
+                      deleted += 1
+                  else:
+                      failed += 1
+                      print(f"  FAILED delete {full_name}#{run['id']} ({run.get('conclusion')}): HTTP {code} {err}", file=sys.stderr)
+
+              total_deleted += deleted
+              total_kept += kept
+              total_failed += failed
+              if deleted or kept or failed:
+                  rows.append((full_name, deleted, kept, failed))
+                  action = "would_delete" if DRY_RUN else "deleted"
+                  print(f"  {full_name}: {action}={deleted}, kept_in_window={kept}, failed={failed}")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              verb = "Would delete (dry-run)" if DRY_RUN else "Deleted"
+              lines = [
+                  f"### Weekly CI Run Cleanup ({', '.join(sorted(OWNERS))})",
+                  f"- Scanned repos: **{len(repos)}**",
+                  f"- Retention: noise (`cancelled`/`skipped`/`stale`/`neutral`) > **{NOISE_DAYS}d**, failure (`failure`/`timed_out`/`action_required`/`startup_failure`) > **{FAILURE_DAYS}d**",
+                  f"- {verb}: **{total_deleted}** | Kept within retention window: **{total_kept}** | Failed deletes: **{total_failed}**",
+                  "",
+              ]
+              if rows:
+                  lines.append(f"| Repository | {verb} | Kept (in window) | Failed |")
+                  lines.append("|---|---:|---:|---:|")
+                  for repo, d, k, f in rows:
+                      lines.append(f"| `{repo}` | {d} | {k} | {f} |")
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+
+          print(f"\nSummary: total_deleted={total_deleted}, total_kept={total_kept}, total_failed={total_failed}")
+          if total_failed > 0:
+              sys.exit(1)
+          PY
